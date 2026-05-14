@@ -1,17 +1,25 @@
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { 
   initializeDatabase, loadCategoriesFromDb, loadLogsFromDb, 
   saveCategoryToDb, saveLogToDb, saveCategoryOrder,
   renameCategoryInDb, deleteCategoryFromDb,
   loadCategoryColorsFromDb, updateCategoryColorInDb,
-  loadCategoryDecaySettingsFromDb, updateCategoryDecaySettingsInDb
+  loadCategoryDecaySettingsFromDb, updateCategoryDecaySettingsInDb,
+  saveDailyNote, loadDailyNote, savePermanentNote, loadPermanentNote,
 } from '../services/db';
 
+// Modular Component Imports
 import ChartView from './ChartView';
 import TableView from './TableView';
 import CategoryTreeView from './CategoryTreeView';
 import EditCategoryModal from './EditCategory';
 import DateTimelinePicker from './DateTimelinePicker';
+import JournalingTab from './JournalingTab';
+import DataViewTab from './DataViewTab';
+import ProblemSolvingTab from './ProblemSolvingTab';
+import RankingTab from './RankingTab';
+import NavMenuDrawer from './NavMenuDrawer';
+
 import { TrackerData } from '../types';
 import { theme } from '../theme';
 
@@ -41,6 +49,21 @@ export default function Dashboard() {
   const [targetParentForSub, setTargetParentForSub] = useState('');
   const [newSubName, setNewSubName] = useState('');
 
+  const [journalDate, setJournalDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [journalNote, setJournalNote] = useState<string>('');
+  const [isSavingNote, setIsSavingNote] = useState(false);
+
+  const [permanentNote, setPermanentNote] = useState<string>('');
+  const [isSavingPermanentNote, setIsSavingPermanentNote] = useState(false);
+
+  const dailyDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const permDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [showDailyNote, setShowDailyNote] = useState(false);
+  const [showPermNote, setShowPermNote] = useState(false);
+
+  const [isNavDrawerOpen, setIsNavDrawerOpen] = useState(false);
+
   // --- DECAY ---
   const processDecayTimeline = (rawLogs: TrackerData[], loadedCategories: Record<string, string[]>, loadedDecay: Record<string, {rate: number, floor: number}>) => {
     if (rawLogs.length === 0) return [];
@@ -63,14 +86,12 @@ export default function Dashboard() {
       Object.keys(loadedCategories).forEach(parentCat => {
         const subs = loadedCategories[parentCat];
 
-        // Calculate the Parent's own direct points/decay (e.g. logging to "Health (General)")
         let parentLogged = (dayLog[parentCat] as number) || 0;
         let parentCurrent = runningTotals[parentCat] || 0;
         
         if (parentLogged !== 0) {
           parentCurrent += parentLogged;
         } else {
-          // Apply Decay
           const rate = loadedDecay[parentCat]?.rate || 0;
           const floor = loadedDecay[parentCat]?.floor || 0;
           if (rate > 0) {
@@ -79,9 +100,8 @@ export default function Dashboard() {
           }
         }
         runningTotals[parentCat] = parentCurrent;
-        let totalDailyValue = parentCurrent; // Start the daily total with the parent's base score
+        let totalDailyValue = parentCurrent; 
 
-        // Calculate all Subcategories' points/decay and ADD them to the total
         subs.forEach(sub => {
           let subLogged = (dayLog[sub] as number) || 0;
           let subCurrent = runningTotals[sub] || 0;
@@ -100,7 +120,6 @@ export default function Dashboard() {
           totalDailyValue += subCurrent;
         });
 
-        // Save the final combined total for the chart
         processedRow[parentCat] = totalDailyValue;
       });
 
@@ -111,7 +130,6 @@ export default function Dashboard() {
   };
 
   const loadData = async (isInitialLoad = false) => {
-    // Only show the "Loading Database..." screen on first boot
     if (isInitialLoad) setIsLoading(true); 
     
     try {
@@ -130,7 +148,6 @@ export default function Dashboard() {
         await new Promise(resolve => setTimeout(resolve, 1000)); 
       }
       
-      // ALWAYS process the math so the chart updates
       const processedChartData = processDecayTimeline(rawLogs, loadedCats, loadedDecay);
       setChartData(processedChartData);
 
@@ -184,7 +201,8 @@ export default function Dashboard() {
     if (!newParentName) return; 
     if (isNameTaken(newParentName)) return alert(`The name "${newParentName}" is already in use.`);
     try {
-      await saveCategoryToDb(newParentName, '');
+      await saveCategoryToDb(newParentName, ''); 
+      await updateCategoryColorInDb(newParentName, theme.accent);
       await loadData();
       setNewParentName('');
       setIsAddCategoryModalOpen(false);
@@ -263,14 +281,78 @@ export default function Dashboard() {
     }
   };
 
-  const ActivityForm = (
-    <form onSubmit={handleSaveLog} style={{ display: 'flex', flexDirection: 'column', gap: '10px', width: '100%' }}>
-      
-      <DateTimelinePicker selectedDateStr={logDate} onDateChange={setLogDate} />
+  // Daily Journaling 
+  useEffect(() => {
+    const fetchNote = async () => {
+      try {
+        const note = await loadDailyNote(journalDate);
+        setJournalNote(note);
+      } catch (error) {
+        console.error("Failed to load note:", error);
+      }
+    };
+    if (activeTab === 'journaling') fetchNote();
+  }, [journalDate, activeTab]);
 
-      <div style={{ display: 'flex', alignItems: 'flex-end', gap: '15px', width: '100%' }}>
-        
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', flex: 1 }}>
+  const handleJournalChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const val = e.target.value;
+    setJournalNote(val);
+    
+    if (dailyDebounceRef.current) clearTimeout(dailyDebounceRef.current);
+    dailyDebounceRef.current = setTimeout(() => {
+      saveDailyNote(journalDate, val);
+      setIsSavingNote(true);
+      setTimeout(() => setIsSavingNote(false), 2000);
+    }, 1500);
+  };
+
+  const handleJournalBlur = () => {
+    if (dailyDebounceRef.current) clearTimeout(dailyDebounceRef.current);
+    saveDailyNote(journalDate, journalNote);
+    setIsSavingNote(true);
+    setTimeout(() => setIsSavingNote(false), 2000);
+  };
+
+  // Permanent Notepad
+  useEffect(() => {
+    const fetchPermNote = async () => {
+      try {
+        const note = await loadPermanentNote();
+        setPermanentNote(note);
+      } catch (error) {
+        console.error("Failed to load permanent note:", error);
+      }
+    };
+    if (activeTab === 'journaling') fetchPermNote();
+  }, [activeTab]);
+
+  const handlePermChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const val = e.target.value;
+    setPermanentNote(val);
+    
+    if (permDebounceRef.current) clearTimeout(permDebounceRef.current);
+    permDebounceRef.current = setTimeout(() => {
+      savePermanentNote(val);
+      setIsSavingPermanentNote(true);
+      setTimeout(() => setIsSavingPermanentNote(false), 2000);
+    }, 1500);
+  };
+
+  const handlePermBlur = () => {
+    if (permDebounceRef.current) clearTimeout(permDebounceRef.current);
+    savePermanentNote(permanentNote);
+    setIsSavingPermanentNote(true);
+    setTimeout(() => setIsSavingPermanentNote(false), 2000);
+  };
+
+  const ActivityForm = (isModal: boolean) => (
+    <form onSubmit={handleSaveLog} style={{ display: 'flex', alignItems: 'flex-end', gap: '15px', width: '100%', flexWrap: 'wrap' }}>
+      <div style={{ width: '100%' }}>
+        <DateTimelinePicker selectedDateStr={logDate} onDateChange={setLogDate} />
+      </div>
+
+      <div style={{ display: 'flex', gap: '15px', flex: '1 1 300px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', flex: '1 1 120px' }}>
           <label style={{ color: theme.textMuted, fontSize: '12px', fontWeight: 'bold', textTransform: 'uppercase' }}>Category</label>
           <select value={selectedParent} onChange={handleParentChange} style={{ padding: '8px 12px', backgroundColor: theme.bgTertiary, border: `1px solid ${theme.border}`, color: theme.textMain, borderRadius: '4px', fontSize: '14px' }}>
             {Object.keys(categories).length === 0 && <option disabled>Create a category first</option>}
@@ -279,7 +361,7 @@ export default function Dashboard() {
         </div>
 
         {categories[selectedParent] && categories[selectedParent].length > 0 && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', flex: 1 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', flex: '1 1 120px' }}>
             <label style={{ color: theme.textMuted, fontSize: '12px', fontWeight: 'bold', textTransform: 'uppercase' }}>Subcategory</label>
             <select value={logTarget} onChange={(e) => setLogTarget(e.target.value)} style={{ padding: '8px 12px', backgroundColor: theme.bgTertiary, border: `1px solid ${theme.border}`, color: theme.textMain, borderRadius: '4px', fontSize: '14px' }}>
               <option value={selectedParent}>{selectedParent} (General)</option>
@@ -288,15 +370,27 @@ export default function Dashboard() {
           </div>
         )} 
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', flex: 0.8 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', flex: '1 1 80px' }}>
           <label style={{ color: theme.textMuted, fontSize: '12px', fontWeight: 'bold', textTransform: 'uppercase' }}>Value (+ / -)</label>
-          <input type="number" step="0.1" value={logValue} onChange={(e) => setLogValue(e.target.value)} placeholder="e.g. 5" required style={{ padding: '8px 12px', backgroundColor: theme.bgTertiary, border: `1px solid ${theme.border}`, color: theme.textMain, borderRadius: '4px', fontSize: '14px' }} />
+          <input type="number" step="1" value={logValue} onChange={(e) => setLogValue(e.target.value)} placeholder="e.g. 5" required style={{ padding: '8px 12px', backgroundColor: theme.bgTertiary, border: `1px solid ${theme.border}`, color: theme.textMain, borderRadius: '4px', fontSize: '14px' }} />
         </div>
+      </div>
 
-        <button type="submit" disabled={Object.keys(categories).length === 0} style={{ backgroundColor: theme.accent, color: 'white', border: 'none', padding: '0 25px', height: '35px', borderRadius: '4px', cursor: 'pointer', fontWeight: 'bold', opacity: Object.keys(categories).length === 0 ? 0.5 : 1 }}>
-          Save
-        </button>
-
+      <div style={{ display: 'flex', justifyContent: 'flex-end', width: isModal ? '100%' : 'auto', marginTop: isModal ? '10px' : '0', flexShrink: 0 }}>
+        {isModal ? (
+          <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'nowrap' }}>
+            <button type="submit" disabled={Object.keys(categories).length === 0} style={{ backgroundColor: theme.accent, color: 'white', border: 'none', padding: '0 25px', height: '35px', borderRadius: '4px', cursor: 'pointer', fontWeight: 'bold', opacity: Object.keys(categories).length === 0 ? 0.5 : 1 }}>
+              Save
+            </button>
+            <button type="button" onClick={() => setIsLogModalOpen(false)} style={{ backgroundColor: theme.bgTertiary, color: theme.textMain, border: `1px solid ${theme.border}`, padding: '0 15px', height: '35px', borderRadius: '4px', cursor: 'pointer' }}>
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <button type="submit" disabled={Object.keys(categories).length === 0} style={{ backgroundColor: theme.accent, color: 'white', border: 'none', padding: '0 25px', height: '35px', borderRadius: '4px', cursor: 'pointer', fontWeight: 'bold', opacity: Object.keys(categories).length === 0 ? 0.5 : 1 }}>
+            Save
+          </button>
+        )}
       </div>
     </form>
   );
@@ -306,11 +400,11 @@ export default function Dashboard() {
   return (
     <div style={{ backgroundColor: theme.bgMain, color: theme.textMain, height: '100vh', display: 'flex', flexDirection: 'column', fontFamily: 'sans-serif', overflow: 'hidden' }}>
       
-      {/* --- INITIALIZATION BLUR SCREEN --- */}
+      {/* INITIALIZATION BLUR SCREEN */}
       {isCalculatingDecay && (
         <div style={{
           position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
-          backgroundColor: 'rgba(0,0,0,0.4)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)', // Native blur support
+          backgroundColor: 'rgba(0,0,0,0.4)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)',
           display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center',
           zIndex: 9999, color: 'white'
         }}>
@@ -323,36 +417,67 @@ export default function Dashboard() {
       {/* HEADER */}
       <div style={{ padding: '20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: `1px solid ${theme.border}` }}>
         <h2 style={{ margin: 0 }}>Life Tracker Dashboard</h2>
+        
         <div style={{ display: 'flex', gap: '15px', alignItems: 'center' }}>
+          {/* Quick Action Button remains easily accessible */}
           {activeTab !== 'main' && (
-            <button onClick={() => setIsLogModalOpen(true)} style={{ backgroundColor: theme.accent, color: 'white', border: 'none', padding: '10px 20px', borderRadius: '4px', cursor: 'pointer', fontWeight: 'bold' }}>+ Log Activity</button>
+            <button 
+              onClick={() => setIsLogModalOpen(true)} 
+              style={{ backgroundColor: theme.accent, color: 'white', border: 'none', padding: '10px 20px', borderRadius: '4px', cursor: 'pointer', fontWeight: 'bold' }}
+            >
+              + Log Activity
+            </button>
           )}
-          <div style={{ display: 'flex', gap: '5px', backgroundColor: theme.bgTertiary, padding: '5px', borderRadius: '8px' }}>
-            {['main', 'categories', 'chart'].map((tab) => (
-              <button key={tab} onClick={() => setActiveTab(tab)} style={{ backgroundColor: activeTab === tab ? theme.bgSecondary : 'transparent', color: activeTab === tab ? theme.textMain : theme.textMuted, border: 'none', padding: '8px 16px', borderRadius: '4px', cursor: 'pointer', textTransform: 'capitalize', fontWeight: activeTab === tab ? 'bold' : 'normal' }}>{tab}</button>
-            ))}
-          </div>
+
+          {/* HAMBURGER MENU BUTTON */}
+          <button 
+            onClick={() => setIsNavDrawerOpen(true)}
+            style={{ 
+              backgroundColor: theme.bgTertiary, 
+              color: theme.textMain, 
+              border: `1px solid ${theme.border}`, 
+              padding: '10px', 
+              borderRadius: '6px', 
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              transition: 'background 0.2s ease'
+            }}
+            title="Open Menu"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="3" y1="12" x2="21" y2="12"></line>
+              <line x1="3" y1="6" x2="21" y2="6"></line>
+              <line x1="3" y1="18" x2="21" y2="18"></line>
+            </svg>
+          </button>
         </div>
       </div>
 
+      {/* SLIDING DRAWER COMPONENT */}
+      <NavMenuDrawer 
+        isOpen={isNavDrawerOpen} 
+        onClose={() => setIsNavDrawerOpen(false)} 
+        activeTab={activeTab} 
+        setActiveTab={setActiveTab} 
+      />
+
       {/* DYNAMIC CONTENT AREA */}
       <div style={{ flex: 1, padding: '20px', overflow: 'hidden' }}>
+        
         {activeTab === 'main' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', height: '100%' }}>
-            
-            {/* TOP ROW: Log New Value */}
             <div style={{ backgroundColor: theme.bgSecondary, padding: '10px 20px', borderRadius: '8px', flexShrink: 0 }}>
               <h3 style={{ marginTop: 0, marginBottom: '5px', fontSize: '16px' }}>Log New Value</h3>
               <div style={{ display: 'flex', justifyContent: 'center' }}>
                 <div style={{ width: '100%', maxWidth: '900px' }}>
-                  {ActivityForm}
+                  {ActivityForm(false)}
                 </div>
               </div>
             </div>
 
-            {/* BOTTOM ROW: Split view for Tree and Chart */}
             <div style={{ display: 'flex', gap: '20px', flex: 1, minHeight: 0 }}>
-              
               <div style={{ flex: 1, overflowY: 'auto', paddingRight: '5px' }}>
                 <CategoryTreeView 
                   categories={categories} 
@@ -372,21 +497,33 @@ export default function Dashboard() {
                   <p style={{ color: theme.textMuted, fontStyle: 'italic', margin: 0 }}>* Placeholder for future feature *</p>
                 </div>
               </div>
-
             </div>
           </div>
         )}
 
-        {activeTab === 'categories' && (
-          <div style={{ height: '100%', overflowY: 'auto', maxWidth: '800px', margin: '0 auto', width: '100%' }}>
-             <CategoryTreeView 
-                categories={categories}
-                categoryColors={categoryColors}
-                onEditClick={(name, parent) => setEditingCategory({ name, parent })} 
-                onAddClick={() => setIsAddCategoryModalOpen(true)}
-                onReorder={handleReorder} 
-             />
-          </div>
+        {/* MODULARIZED TAB BLOCKS */}
+        {activeTab === 'journaling' && (
+          <JournalingTab 
+            categories={categories}
+            categoryColors={categoryColors}
+            journalDate={journalDate}
+            journalNote={journalNote}
+            permanentNote={permanentNote}
+            isSavingNote={isSavingNote}
+            isSavingPermanentNote={isSavingPermanentNote}
+            showDailyNote={showDailyNote}
+            showPermNote={showPermNote}
+            setJournalDate={setJournalDate}
+            handleJournalChange={handleJournalChange}
+            handleJournalBlur={handleJournalBlur}
+            handlePermChange={handlePermChange}
+            handlePermBlur={handlePermBlur}
+            setShowDailyNote={setShowDailyNote}
+            setShowPermNote={setShowPermNote}
+            setEditingCategory={setEditingCategory}
+            setIsAddCategoryModalOpen={setIsAddCategoryModalOpen}
+            handleReorder={handleReorder}
+          />
         )}
 
         {activeTab === 'chart' && (
@@ -394,6 +531,11 @@ export default function Dashboard() {
              <ChartView data={chartData} categories={categories} categoryColors={categoryColors} />
           </div>
         )}
+
+        {activeTab === 'dataView' && <DataViewTab onDataSaved={loadData} />}
+        {activeTab === 'problemSolving' && <ProblemSolvingTab />}
+        {activeTab === 'ranking' && <RankingTab />}
+
       </div>
 
       {/* ADD CATEGORY MODAL */}
@@ -436,7 +578,6 @@ export default function Dashboard() {
         <EditCategoryModal 
           category={editingCategory}
           currentColor={categoryColors[editingCategory.parent || editingCategory.name] || theme.accent}
-          // Pass the decay settings down (default to 0 if not set)
           currentDecayRate={categoryDecay[editingCategory.name]?.rate || 0}
           currentDecayFloor={categoryDecay[editingCategory.name]?.floor || 0}
           onClose={() => setEditingCategory(null)}
@@ -480,10 +621,7 @@ export default function Dashboard() {
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.7)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1000 }}>
           <div style={{ backgroundColor: theme.bgSecondary, padding: '30px', borderRadius: '8px', width: '500px', border: `1px solid ${theme.border}` }}>
             <h3 style={{ marginTop: 0, marginBottom: '20px' }}>Log New Value</h3>
-            {ActivityForm}
-            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '10px' }}>
-               <button type="button" onClick={() => setIsLogModalOpen(false)} style={{ backgroundColor: 'transparent', color: theme.textMain, border: 'none', cursor: 'pointer', padding: '10px' }}>Cancel</button>
-            </div>
+            {ActivityForm(true)}
           </div>
         </div>
       )}

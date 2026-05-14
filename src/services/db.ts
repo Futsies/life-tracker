@@ -32,6 +32,9 @@ export async function initializeDatabase() {
     );
   `);
 
+  await db.execute('CREATE TABLE IF NOT EXISTS daily_notes (date TEXT PRIMARY KEY, note TEXT)');
+  await db.execute('CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)');
+
   try { // Add sort_order to existing table
     await db.execute('ALTER TABLE categories ADD COLUMN sort_order INTEGER DEFAULT 0');
   } catch (e) {
@@ -60,9 +63,11 @@ export async function initializeDatabase() {
 
 export async function saveCategoryToDb(name: string, parent: string = '') {
   const db = await getDb();
+  const parentVal = parent === '' ? null : parent;
+  
   await db.execute(
-    'INSERT INTO categories (name, parent) VALUES (?, ?)',
-    [name, parent]
+    'INSERT OR IGNORE INTO categories (name, parent) VALUES (?, ?)',
+    [name, parentVal]
   );
 }
 
@@ -163,7 +168,9 @@ export async function deleteCategoryFromDb(name: string) {
 export async function loadCategoryColorsFromDb(): Promise<Record<string, string>> {
   const db = await getDb();
   // We only need to load colors for the Main Categories
-  const rows = await db.select<{name: string, color: string}[]>('SELECT name, color FROM categories WHERE parent IS NULL');
+  const rows = await db.select<{name: string, color: string}[]>(
+    "SELECT name, color FROM categories WHERE parent IS NULL OR parent = ''"
+  );
   const colors: Record<string, string> = {};
   rows.forEach(r => { colors[r.name] = r.color || '#5865F2'; });
   return colors;
@@ -188,3 +195,27 @@ export async function updateCategoryDecaySettingsInDb(name: string, rate: number
   const db = await getDb();
   await db.execute('UPDATE categories SET decay_rate = ?, decay_floor = ? WHERE name = ?', [rate, floor, name]);
 }
+
+// --- DAILY JOURNALING NOTES ---
+export const saveDailyNote = async (date: string, note: string) => {
+  const db = await getDb();
+  await db.execute('INSERT OR REPLACE INTO daily_notes (date, note) VALUES ($1, $2)', [date, note]);
+};
+
+export const loadDailyNote = async (date: string): Promise<string> => {
+  const db = await getDb();
+  const result = await db.select<{note: string}[]>('SELECT note FROM daily_notes WHERE date = $1', [date]);
+  return result.length > 0 ? result[0].note : '';
+};
+
+// --- PERMANENT NOTEPAD (GLOBAL) ---
+export const savePermanentNote = async (note: string) => {
+  const db = await getDb();
+  await db.execute('INSERT OR REPLACE INTO app_settings (key, value) VALUES ($1, $2)', ['permanent_note', note]);
+};
+
+export const loadPermanentNote = async (): Promise<string> => {
+  const db = await getDb();
+  const result = await db.select<{value: string}[]>('SELECT value FROM app_settings WHERE key = $1', ['permanent_note']);
+  return result.length > 0 ? result[0].value : ''; 
+};
